@@ -31,7 +31,7 @@ select cron.schedule('trim-locations', '30 0 * * *',
 
 -- Push: each new notification calls the "push" edge function.
 -- Set once per install (see docs/INSTALL.md):
---   alter database postgres set app.push_url = 'http://kong:8000/functions/v1/push';
+--   alter database postgres set app.push_url = 'http://api-gw:8000/functions/v1/push';
 --   alter database postgres set app.push_key = '<service role key>';
 create or replace function send_push() returns trigger
 language plpgsql security definer set search_path = public, extensions as $$
