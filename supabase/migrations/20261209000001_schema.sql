@@ -1,5 +1,6 @@
 -- Shuttle tracker: core schema
--- Plan (routes, stops, assignments) is separate from what happened (trips, boardings, locations).
+-- Plan (routes, stops, assignments) is separate from what happened (trips, boardings).
+-- No GPS or location of people or buses is collected.
 
 create extension if not exists pgcrypto;
 
@@ -17,7 +18,6 @@ create table profiles (
   staff_id text unique,
   role user_role not null default 'employee',
   language text not null default 'ar' check (language in ('ar', 'en')),
-  push_token text,
   active boolean not null default true,
   created_at timestamptz not null default now()
 );
@@ -39,9 +39,7 @@ create table buses (
 create table stops (
   id uuid primary key default gen_random_uuid(),
   name text not null,
-  lat double precision not null check (lat between -90 and 90),
-  lng double precision not null check (lng between -180 and 180),
-  radius_m int not null default 150,
+  description text, -- landmark so drivers and employees know the place
   is_plant_gate boolean not null default false
 );
 
@@ -105,29 +103,14 @@ create table boardings (
   status boarding_status not null default 'pending',
   method boarding_method,
   at timestamptz,
-  lat double precision,
-  lng double precision,
-  flagged boolean not null default false, -- boarded far from the planned stop
-  near_notified boolean not null default false,
+  next_notified boolean not null default false, -- told "the bus is coming to you next"
   unique (trip_id, employee_id)
 );
-
-create table bus_locations (
-  id bigserial primary key,
-  trip_id uuid not null references trips (id) on delete cascade,
-  bus_id uuid references buses (id),
-  recorded_at timestamptz not null,
-  lat double precision not null,
-  lng double precision not null,
-  speed_mps real,
-  heading real
-);
-create index bus_locations_trip_time on bus_locations (trip_id, recorded_at desc);
 
 create table notifications (
   id bigserial primary key,
   user_id uuid not null references profiles (id) on delete cascade,
-  kind text not null, -- bus_near, bus_arrived, missed, delay, sos, trip_changed
+  kind text not null, -- bus_next, missed, delay, breakdown, sos
   title_en text not null,
   title_ar text not null,
   body_en text,

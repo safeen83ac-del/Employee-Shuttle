@@ -1,4 +1,4 @@
--- Business logic. Phones call these through supabase.rpc(...).
+-- Business logic. The web pages call these through supabase.rpc(...).
 -- All are security definer and check the caller's role themselves.
 
 -- Plant time zone (change with: alter database postgres set app.timezone = '...')
@@ -6,16 +6,8 @@ create or replace function plant_tz() returns text language sql stable as $$
   select coalesce(nullif(current_setting('app.timezone', true), ''), 'Asia/Baghdad')
 $$;
 
-create or replace function distance_m(lat1 double precision, lng1 double precision,
-                                      lat2 double precision, lng2 double precision)
-returns double precision language sql immutable as $$
-  select 2 * 6371000 * asin(sqrt(
-    power(sin(radians(lat2 - lat1) / 2), 2) +
-    cos(radians(lat1)) * cos(radians(lat2)) * power(sin(radians(lng2 - lng1) / 2), 2)))
-$$;
-
 -- Rotating QR code: first 8 hex chars of HMAC-SHA256(secret, 30-second step).
--- The mobile app computes the same value (mobile/src/lib/qr.ts).
+-- The web app computes the same value (web/src/lib/qr.ts).
 create or replace function qr_code_for(p_secret text, p_step bigint) returns text
 language sql immutable set search_path = public, extensions as $$
   select left(encode(hmac(p_step::text, p_secret, 'sha256'), 'hex'), 8)
@@ -104,6 +96,17 @@ begin
       perform notify_dispatchers('missed', p_trip,
         n || ' no-show(s) at ' || s.name, n || ' غياب في ' || s.name);
     end if;
+    -- tell the people waiting at the next stop that the bus is coming to them
+    for b in update boardings bo set next_notified = true
+             from route_stops rs
+             where bo.trip_id = p_trip and rs.route_id = r.id and rs.seq = p_seq + 1
+               and bo.stop_id = rs.stop_id and bo.status = 'pending' and not bo.next_notified
+             returning bo.employee_id loop
+      perform notify_user(b.employee_id, 'bus_next', p_trip,
+        'Your bus is coming next', 'حافلتك قادمة إليك الآن',
+        'The bus has left ' || s.name || '. Your stop is next.',
+        'غادرت الحافلة ' || s.name || '. محطتك هي التالية.');
+    end loop;
   else
     if p_seq = (select min(seq) from route_stops where route_id = r.id) then
       -- leaving the plant gate: anyone not checked in missed the ride home
@@ -139,50 +142,13 @@ begin
   update trips set status = 'done', actual_end = now() where id = p_trip;
 end $$;
 
--- Batch upload of GPS points (also used for the offline backlog).
--- p_points: [{"t":"2026-12-09T06:10:00Z","lat":..,"lng":..,"speed":..,"heading":..}, ...]
-create or replace function record_locations(p_trip uuid, p_points jsonb) returns int
-language plpgsql security definer set search_path = public as $$
-declare t trips; n int; last record; b record;
-begin
-  if not drives_trip(p_trip) then raise exception 'not_your_trip'; end if;
-  select * into t from trips where id = p_trip;
-  if t.status not in ('active', 'done') then raise exception 'trip_not_active'; end if;
-
-  insert into bus_locations (trip_id, bus_id, recorded_at, lat, lng, speed_mps, heading)
-  select p_trip, t.bus_id, (p->>'t')::timestamptz, (p->>'lat')::float8, (p->>'lng')::float8,
-         (p->>'speed')::real, (p->>'heading')::real
-  from jsonb_array_elements(p_points) p
-  where t.actual_end is null or (p->>'t')::timestamptz <= t.actual_end;
-  get diagnostics n = row_count;
-
-  if t.status = 'active' then
-    select lat, lng into last from bus_locations where trip_id = p_trip order by recorded_at desc limit 1;
-    -- "bus is near" alert: within 1.5 km of a waiting passenger's stop (morning trips)
-    for b in
-      update boardings bo set near_notified = true
-      from stops s, routes r
-      where bo.trip_id = p_trip and bo.stop_id = s.id and r.id = t.route_id and r.direction = 'to_plant'
-        and bo.status = 'pending' and not bo.near_notified
-        and distance_m(last.lat, last.lng, s.lat, s.lng) < 1500
-      returning bo.employee_id, s.name
-    loop
-      perform notify_user(b.employee_id, 'bus_near', p_trip,
-        'Your bus is near', 'حافلتك قريبة',
-        'The bus is about to reach ' || b.name || '.', 'الحافلة على وشك الوصول إلى ' || b.name || '.');
-    end loop;
-  end if;
-  return n;
-end $$;
-
 -- Driver checks an employee in, by QR scan or by tapping their name.
--- p_at / p_lat / p_lng come from the driver phone (it may upload later when offline).
+-- p_at comes from the driver phone (it may upload later when offline).
 create or replace function board(p_trip uuid, p_employee uuid, p_method boarding_method,
-  p_at timestamptz default now(), p_lat double precision default null,
-  p_lng double precision default null, p_qr_code text default null)
+  p_at timestamptz default now(), p_qr_code text default null)
 returns boardings
 language plpgsql security definer set search_path = public as $$
-declare bo boardings; r routes; s stops; secret text; step bigint; ok boolean := false;
+declare bo boardings; secret text; step bigint; ok boolean := false;
 begin
   if not drives_trip(p_trip) then raise exception 'not_your_trip'; end if;
   select * into bo from boardings where trip_id = p_trip and employee_id = p_employee;
@@ -197,16 +163,7 @@ begin
     if not ok then raise exception 'invalid_qr'; end if;
   end if;
 
-  select r2.* into r from routes r2 join trips t on t.route_id = r2.id where t.id = p_trip;
-  if r.direction = 'to_plant' then
-    select * into s from stops where id = bo.stop_id;
-  else
-    select st.* into s from route_stops rs join stops st on st.id = rs.stop_id
-    where rs.route_id = r.id order by rs.seq limit 1;
-  end if;
-
-  update boardings set status = 'boarded', method = p_method, at = p_at, lat = p_lat, lng = p_lng,
-    flagged = p_lat is not null and distance_m(p_lat, p_lng, s.lat, s.lng) > greatest(s.radius_m * 3, 300)
+  update boardings set status = 'boarded', method = p_method, at = p_at
   where id = bo.id returning * into bo;
   return bo;
 end $$;
@@ -216,7 +173,7 @@ create or replace function unboard(p_trip uuid, p_employee uuid) returns void
 language plpgsql security definer set search_path = public as $$
 begin
   if not drives_trip(p_trip) then raise exception 'not_your_trip'; end if;
-  update boardings set status = 'pending', method = null, at = null, lat = null, lng = null, flagged = false
+  update boardings set status = 'pending', method = null, at = null
   where trip_id = p_trip and employee_id = p_employee and status = 'boarded';
 end $$;
 
@@ -231,15 +188,14 @@ begin
 end $$;
 
 -- Driver: report a delay or SOS.
-create or replace function report_issue(p_trip uuid, p_kind text, p_note text default null,
-  p_lat double precision default null, p_lng double precision default null) returns void
+create or replace function report_issue(p_trip uuid, p_kind text, p_note text default null) returns void
 language plpgsql security definer set search_path = public as $$
 declare b record;
 begin
   if not drives_trip(p_trip) then raise exception 'not_your_trip'; end if;
   if p_kind not in ('delay', 'breakdown', 'sos') then raise exception 'bad_kind'; end if;
   insert into audit_log (actor, action, detail)
-  values (auth.uid(), 'issue_' || p_kind, jsonb_build_object('trip', p_trip, 'note', p_note, 'lat', p_lat, 'lng', p_lng));
+  values (auth.uid(), 'issue_' || p_kind, jsonb_build_object('trip', p_trip, 'note', p_note));
   perform notify_dispatchers(p_kind, p_trip,
     case p_kind when 'sos' then 'SOS from a driver' when 'breakdown' then 'Bus breakdown' else 'Bus delayed' end,
     case p_kind when 'sos' then 'نداء طوارئ من سائق' when 'breakdown' then 'عطل في الحافلة' else 'تأخر الحافلة' end,
@@ -251,10 +207,9 @@ begin
   end if;
 end $$;
 
-create or replace function update_my_settings(p_language text default null, p_push_token text default null)
+create or replace function update_my_settings(p_language text default null)
 returns void language sql security definer set search_path = public as $$
-  update profiles set language = coalesce(p_language, language), push_token = coalesce(p_push_token, push_token)
-  where id = auth.uid()
+  update profiles set language = coalesce(p_language, language) where id = auth.uid()
 $$;
 
 -- Lock down: only signed-in users may call; each function checks the role itself.

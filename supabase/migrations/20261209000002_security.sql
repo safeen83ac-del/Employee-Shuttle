@@ -41,7 +41,6 @@ alter table route_stops enable row level security;
 alter table assignments enable row level security;
 alter table trips enable row level security;
 alter table boardings enable row level security;
-alter table bus_locations enable row level security;
 alter table notifications enable row level security;
 alter table audit_log enable row level security;
 
@@ -87,13 +86,6 @@ create policy board_self on boardings for select using (employee_id = auth.uid()
 create policy board_driver on boardings for select using (drives_trip(trip_id));
 create policy board_dispatch on boardings for all using (is_dispatcher()) with check (is_dispatcher());
 
--- bus locations: riders only while the trip is active
-create policy loc_rider on bus_locations for select using (
-  rides_trip(trip_id) and exists (select 1 from trips t where t.id = trip_id and t.status = 'active')
-);
-create policy loc_driver on bus_locations for select using (drives_trip(trip_id));
-create policy loc_dispatch on bus_locations for select using (is_dispatcher());
-
 -- notifications
 create policy notif_self on notifications for select using (user_id = auth.uid());
 create policy notif_dispatch on notifications for select using (is_dispatcher());
@@ -101,5 +93,5 @@ create policy notif_dispatch on notifications for select using (is_dispatcher())
 -- audit log
 create policy audit_dispatch on audit_log for select using (is_dispatcher());
 
--- live updates for apps and dashboard (row-level security still applies)
-alter publication supabase_realtime add table bus_locations, boardings, trips;
+-- live updates for the web pages (row-level security still applies)
+alter publication supabase_realtime add table boardings, trips, notifications;
